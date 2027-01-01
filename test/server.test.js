@@ -73,3 +73,13 @@ test('app routes without an extension still get the app shell', async () => {
   assert.equal(r.status, 200);
   assert.match(r.body, /<div id="app">/);
 });
+
+test('local Firebase config: 404 with JSON when the file is absent (client then reports it)', async () => {
+  const r = await get('/firebase-applet-config.json');
+  if (r.status === 200) {
+    assert.doesNotThrow(() => JSON.parse(r.body));
+  } else {
+    assert.equal(r.status, 404);
+    assert.match(r.headers['content-type'], /application\/json/);
+  }
+});

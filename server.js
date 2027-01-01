@@ -49,7 +49,8 @@ export function handleRequest(req, res) {
   if (reqPath === '/firebase-applet-config.json') {
     fs.readFile(firebaseConfigPath, (err, data) => {
       if (err) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
+        // No local config file: the client then reports that Firebase isn't configured.
+        res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ error: 'Config unavailable' }));
         return;
       }
@@ -117,6 +118,8 @@ export function createServer() {
   return http.createServer(handleRequest);
 }
 
+// Local development server. Production is Firebase Hosting (see firebase.json),
+// which serves public/ and the Firebase config at /__/firebase/init.json.
 // Only listen when run directly (`node server.js`), so tests can import the handler.
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   createServer().listen(PORT, HOST, () => {
