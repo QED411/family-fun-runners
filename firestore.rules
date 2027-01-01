@@ -1,0 +1,431 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection clubs (ID: {clubId}):
+//   clubId (string 2..64, immutable, == doc ID), clubName (string 2..80), ownerId (string, immutable),
+//   joinCode (string 8..40, cryptographically random club invite secret), createdAt (string <= 40, immutable).
+// - Collection members (ID: {userId} == Firebase Auth UID):
+//   PII-free family club profile fields: ownerId (string, immutable, == userId), clubId (string 2..64),
+//   clubName (string 2..80), joinCode (string 8..40, verified against /clubs/{clubId}), displayName (string 2..80),
+//   rosterSlot (string <= 64), city (string 2..80), targetRace (string 2..120), targetDistance (enum),
+//   fitnessLevel (enum), trainingMode (enum), nuffieldMember (bool), daysPerWeek (number 2..7),
+//   includeEggs (bool), nutritionMode (enum), dailyProteinTarget (number 50..200), fastingProtocol (enum),
+//   fastingActiveSince (string <= 40), struggleWindows (list <= 5, element-validated), appleHealthConnected (bool),
+//   totalMiles (number >= 0, bounded deltas), totalWorkouts (number >= 0, bounded deltas),
+//   floorDays (number >= 0, bounded deltas), totalXp (number >= 0, bounded deltas),
+//   currentStreak (number >= 0, bounded deltas), bestStreak (number >= 0, bounded deltas),
+//   lastActiveDate (string <= 20), interviewCompleted (bool),
+//   createdAt (string <= 40, immutable), updatedAt (string <= 40).
+// - Collection activityLogs (ID: auto):
+//   ownerId (string, immutable), clubId (string 2..64, immutable, verified against caller's member profile),
+//   memberName (string <= 80, matches caller profile), memberCity (string <= 80), type (enum),
+//   title (string <= 120), miles (number 0..50), durationMin (number 0..360), proteinGrams (number 0..180),
+//   xpEarned (number 5..300), mode (enum), notes (string <= 280), loggedDate (string <= 20),
+//   createdAt (string <= 40, immutable).
+// - Collection weekPlans (ID: {userId} == Firebase Auth UID):
+//   ownerId (string, immutable, == userId), weekStart (string <= 20), days (list of size 7, element-validated),
+//   updatedAt (string <= 40).
+// - Collection defaultOrders (ID: auto):
+//   ownerId (string, immutable), placeName (string <= 80), cityTag (string <= 60), orderText (string <= 240),
+//   proteinGrams (number 5..120), orderUrl (string <= 300, empty or http/https), containsEgg (bool),
+//   createdAt (string <= 40, immutable).
+// - Collection weighIns (ID: auto):
+//   ownerId (string, immutable), weightKg (number 20..300), displayUnit (enum kg|lb), bodyFatPct (number 0..70),
+//   musclePct (number 0..85), scaleSource (enum), shareMode (enum), loggedDate (string <= 20),
+//   createdAt (string <= 40, immutable).
+// - Collection cheers (ID: auto):
+//   ownerId (string, immutable), clubId (string 2..64, verified against caller & target activityLog),
+//   fromName (string <= 80), activityLogId (string <= 128, must exist in same club), emoji (enum),
+//   createdAt (string <= 40, immutable).
+// - Collection familyInvites (ID: auto):
+//   ownerId (string, immutable), clubId (string 2..64, verified against caller's club), code (string 3..40),
+//   createdByName (string <= 80), targetCity (string <= 80), welcomeNote (string <= 200),
+//   createdAt (string <= 40, immutable).
+//
+// Access Matrix:
+// - clubs: get -> club owner or verified club member; list -> denied (prevents club/code enumeration);
+//          create -> authenticated creator if club does not exist; update/delete -> club owner only.
+// - members: get -> self or verified same-club member; list -> verified same-club members only (client filters by clubId);
+//            create -> owner with verified club ownership or matching club joinCode and strict initial stat caps;
+//            update -> owner with bounded per-update stat deltas and club joinCode check if switching clubs;
+//            delete -> owner only.
+// - activityLogs: get/list -> verified same-club members only (client filters by clubId);
+//                 create -> verified member of target clubId (ownerId == uid); update -> denied (immutable); delete -> owner only.
+// - weekPlans: get/list/create/update/delete -> owner only (private personal calendar sketchpad).
+// - defaultOrders: get/list/create/update/delete -> owner only (private saved restaurant defaults).
+// - weighIns: get/list/create/update/delete -> owner only (strictly private smart scale history).
+// - cheers: get/list -> verified same-club members only (client filters by clubId);
+//           create -> verified club member cheering an existing activityLog in the same club; update -> denied; delete -> sender only.
+// - familyInvites: get/list -> creator (owner) only; create -> verified member of target clubId; update -> denied; delete -> creator only.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasMemberProfile() {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/members/$(request.auth.uid));
+    }
+
+    function myMemberData() {
+      return get(/databases/$(database)/documents/members/$(request.auth.uid)).data;
+    }
+
+    function isClubMember(clubId) {
+      return hasMemberProfile() && myMemberData().clubId == clubId;
+    }
+
+    function canJoinClub(clubId, joinCode) {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/clubs/$(clubId))
+        && (
+          get(/databases/$(database)/documents/clubs/$(clubId)).data.ownerId == request.auth.uid
+          || get(/databases/$(database)/documents/clubs/$(clubId)).data.joinCode == joinCode
+        );
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidOptionalUrl(url) {
+      return url is string && url.size() <= 300
+        && (url == '' || url.matches('^https://.*') || url.matches('^http://.*'));
+    }
+
+    function isValidStruggleWindow(w) {
+      return w is map
+        && w.keys().hasAll(['id', 'pingTime', 'trapTime', 'title', 'preAction', 'inMomentCue', 'enabled'])
+        && w.keys().hasOnly(['id', 'pingTime', 'trapTime', 'title', 'preAction', 'inMomentCue', 'enabled'])
+        && w.id is string && w.id.size() > 0 && w.id.size() <= 40
+        && w.pingTime is string && w.pingTime.size() > 0 && w.pingTime.size() <= 16
+        && w.trapTime is string && w.trapTime.size() > 0 && w.trapTime.size() <= 16
+        && w.title is string && w.title.size() > 0 && w.title.size() <= 100
+        && w.preAction is string && w.preAction.size() > 0 && w.preAction.size() <= 260
+        && w.inMomentCue is string && w.inMomentCue.size() > 0 && w.inMomentCue.size() <= 260
+        && w.enabled is bool;
+    }
+
+    function isValidStruggleWindowsList(listVal) {
+      return listVal is list
+        && listVal.size() <= 5
+        && (listVal.size() < 1 || isValidStruggleWindow(listVal[0]))
+        && (listVal.size() < 2 || isValidStruggleWindow(listVal[1]))
+        && (listVal.size() < 3 || isValidStruggleWindow(listVal[2]))
+        && (listVal.size() < 4 || isValidStruggleWindow(listVal[3]))
+        && (listVal.size() < 5 || isValidStruggleWindow(listVal[4]));
+    }
+
+    function isValidWeekDay(d) {
+      return d is map
+        && d.keys().hasAll(['day', 'move', 'fasting', 'eventFlag'])
+        && d.keys().hasOnly(['day', 'move', 'fasting', 'eventFlag'])
+        && d.day in ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+        && d.move is string && d.move.size() > 0 && d.move.size() <= 60
+        && d.fasting is string && d.fasting.size() > 0 && d.fasting.size() <= 60
+        && d.eventFlag is string && d.eventFlag.size() > 0 && d.eventFlag.size() <= 60;
+    }
+
+    function isValidWeekDaysList(days) {
+      return days is list
+        && days.size() == 7
+        && isValidWeekDay(days[0])
+        && isValidWeekDay(days[1])
+        && isValidWeekDay(days[2])
+        && isValidWeekDay(days[3])
+        && isValidWeekDay(days[4])
+        && isValidWeekDay(days[5])
+        && isValidWeekDay(days[6]);
+    }
+
+    function isValidClub(data, clubId) {
+      return data.keys().hasAll(['clubId', 'clubName', 'ownerId', 'joinCode', 'createdAt'])
+        && data.keys().hasOnly(['clubId', 'clubName', 'ownerId', 'joinCode', 'createdAt'])
+        && data.clubId is string && data.clubId == clubId && data.clubId.size() >= 2 && data.clubId.size() <= 64
+        && data.clubName is string && data.clubName.size() >= 2 && data.clubName.size() <= 80
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128
+        && data.joinCode is string && data.joinCode.size() >= 8 && data.joinCode.size() <= 40
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 40;
+    }
+
+    function isValidMember(data) {
+      return data.keys().hasAll([
+          'ownerId', 'clubId', 'clubName', 'joinCode', 'displayName', 'rosterSlot', 'city', 'targetRace',
+          'targetDistance', 'fitnessLevel', 'trainingMode', 'nuffieldMember',
+          'daysPerWeek', 'includeEggs', 'nutritionMode', 'dailyProteinTarget',
+          'fastingProtocol', 'fastingActiveSince', 'struggleWindows',
+          'appleHealthConnected', 'totalMiles', 'totalWorkouts', 'floorDays',
+          'totalXp', 'currentStreak', 'bestStreak', 'lastActiveDate',
+          'interviewCompleted', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'clubId', 'clubName', 'joinCode', 'displayName', 'rosterSlot', 'city', 'targetRace',
+          'targetDistance', 'fitnessLevel', 'trainingMode', 'nuffieldMember',
+          'daysPerWeek', 'includeEggs', 'nutritionMode', 'dailyProteinTarget',
+          'fastingProtocol', 'fastingActiveSince', 'struggleWindows',
+          'appleHealthConnected', 'totalMiles', 'totalWorkouts', 'floorDays',
+          'totalXp', 'currentStreak', 'bestStreak', 'lastActiveDate',
+          'interviewCompleted', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128
+        && data.clubId is string && data.clubId.size() >= 2 && data.clubId.size() <= 64
+        && data.clubName is string && data.clubName.size() >= 2 && data.clubName.size() <= 80
+        && data.joinCode is string && data.joinCode.size() >= 8 && data.joinCode.size() <= 40
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 80
+        && data.rosterSlot is string && data.rosterSlot.size() <= 64
+        && data.city is string && data.city.size() >= 2 && data.city.size() <= 80
+        && data.targetRace is string && data.targetRace.size() >= 2 && data.targetRace.size() <= 120
+        && data.targetDistance in ['marathon', 'half', '10k', '5k']
+        && data.fitnessLevel in ['beginner', 'casual', 'experienced']
+        && data.trainingMode in ['bodyweight', 'gym', 'nuffield', 'hybrid']
+        && data.nuffieldMember is bool
+        && data.daysPerWeek is number && data.daysPerWeek >= 2 && data.daysPerWeek <= 7
+        && data.includeEggs is bool
+        && data.nutritionMode in ['simple', 'specific']
+        && data.dailyProteinTarget is number && data.dailyProteinTarget >= 50 && data.dailyProteinTarget <= 200
+        && data.fastingProtocol in ['none', '16_8', '18_6', 'omad', 'adf']
+        && data.fastingActiveSince is string && data.fastingActiveSince.size() <= 40
+        && isValidStruggleWindowsList(data.struggleWindows)
+        && data.appleHealthConnected is bool
+        && data.totalMiles is number && data.totalMiles >= 0 && data.totalMiles <= 25000
+        && data.totalWorkouts is number && data.totalWorkouts >= 0 && data.totalWorkouts <= 10000
+        && data.floorDays is number && data.floorDays >= 0 && data.floorDays <= 3650
+        && data.totalXp is number && data.totalXp >= 0 && data.totalXp <= 1000000
+        && data.currentStreak is number && data.currentStreak >= 0 && data.currentStreak <= 3650
+        && data.bestStreak is number && data.bestStreak >= 0 && data.bestStreak <= 3650
+        && data.bestStreak >= data.currentStreak
+        && data.lastActiveDate is string && data.lastActiveDate.size() <= 20
+        && data.interviewCompleted is bool
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 40
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 40;
+    }
+
+    function isValidInitialMemberStats(data) {
+      return data.totalMiles <= 50
+        && data.totalWorkouts <= 1
+        && data.floorDays <= 1
+        && data.totalXp <= 350
+        && data.currentStreak <= 1
+        && data.bestStreak <= 1;
+    }
+
+    function isValidMemberStatsUpdate(prev, next) {
+      return next.totalMiles >= prev.totalMiles && next.totalMiles <= prev.totalMiles + 50
+        && next.totalWorkouts >= prev.totalWorkouts && next.totalWorkouts <= prev.totalWorkouts + 1
+        && next.floorDays >= prev.floorDays && next.floorDays <= prev.floorDays + 1
+        && next.totalXp >= prev.totalXp && next.totalXp <= prev.totalXp + 300
+        && next.currentStreak <= prev.currentStreak + 1
+        && next.bestStreak >= prev.bestStreak && next.bestStreak <= prev.bestStreak + 1;
+    }
+
+    function isValidActivityLog(data) {
+      return data.keys().hasAll([
+          'ownerId', 'clubId', 'memberName', 'memberCity', 'type', 'title',
+          'miles', 'durationMin', 'proteinGrams', 'xpEarned',
+          'mode', 'notes', 'loggedDate', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'clubId', 'memberName', 'memberCity', 'type', 'title',
+          'miles', 'durationMin', 'proteinGrams', 'xpEarned',
+          'mode', 'notes', 'loggedDate', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128
+        && data.clubId is string && data.clubId.size() >= 2 && data.clubId.size() <= 64
+        && data.memberName is string && data.memberName.size() > 0 && data.memberName.size() <= 80
+        && data.memberCity is string && data.memberCity.size() > 0 && data.memberCity.size() <= 80
+        && data.type in ['run', 'walk', 'strength', 'swim', 'mobility', 'meal']
+        && data.title is string && data.title.size() > 0 && data.title.size() <= 120
+        && data.miles is number && data.miles >= 0 && data.miles <= 50
+        && data.durationMin is number && data.durationMin >= 0 && data.durationMin <= 360
+        && data.proteinGrams is number && data.proteinGrams >= 0 && data.proteinGrams <= 180
+        && data.xpEarned is number && data.xpEarned >= 5 && data.xpEarned <= 300
+        && data.mode in ['bodyweight', 'gym', 'nuffield', 'outdoor', 'nutrition']
+        && data.notes is string && data.notes.size() <= 280
+        && data.loggedDate is string && data.loggedDate.size() > 0 && data.loggedDate.size() <= 20
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 40;
+    }
+
+    function isValidWeekPlan(data) {
+      return data.keys().hasAll(['ownerId', 'weekStart', 'days', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'weekStart', 'days', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128
+        && data.weekStart is string && data.weekStart.size() > 0 && data.weekStart.size() <= 20
+        && isValidWeekDaysList(data.days)
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 40;
+    }
+
+    function isValidDefaultOrder(data) {
+      return data.keys().hasAll([
+          'ownerId', 'placeName', 'cityTag', 'orderText',
+          'proteinGrams', 'orderUrl', 'containsEgg', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'placeName', 'cityTag', 'orderText',
+          'proteinGrams', 'orderUrl', 'containsEgg', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128
+        && data.placeName is string && data.placeName.size() > 0 && data.placeName.size() <= 80
+        && data.cityTag is string && data.cityTag.size() <= 60
+        && data.orderText is string && data.orderText.size() > 0 && data.orderText.size() <= 240
+        && data.proteinGrams is number && data.proteinGrams >= 5 && data.proteinGrams <= 120
+        && isValidOptionalUrl(data.orderUrl)
+        && data.containsEgg is bool
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 40;
+    }
+
+    function isValidCheer(data) {
+      return data.keys().hasAll(['ownerId', 'clubId', 'fromName', 'activityLogId', 'emoji', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'clubId', 'fromName', 'activityLogId', 'emoji', 'createdAt'])
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128
+        && data.clubId is string && data.clubId.size() >= 2 && data.clubId.size() <= 64
+        && data.fromName is string && data.fromName.size() > 0 && data.fromName.size() <= 80
+        && data.activityLogId is string && data.activityLogId.size() > 0 && data.activityLogId.size() <= 128
+        && data.emoji in ['🔥', '👏', '💪', '🥗']
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 40;
+    }
+
+    function isValidInvite(data) {
+      return data.keys().hasAll(['ownerId', 'clubId', 'code', 'createdByName', 'targetCity', 'welcomeNote', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'clubId', 'code', 'createdByName', 'targetCity', 'welcomeNote', 'createdAt'])
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128
+        && data.clubId is string && data.clubId.size() >= 2 && data.clubId.size() <= 64
+        && data.code is string && data.code.size() >= 3 && data.code.size() <= 40
+        && data.createdByName is string && data.createdByName.size() > 0 && data.createdByName.size() <= 80
+        && data.targetCity is string && data.targetCity.size() > 0 && data.targetCity.size() <= 80
+        && data.welcomeNote is string && data.welcomeNote.size() <= 200
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 40;
+    }
+
+    function isValidWeighIn(data) {
+      return data.keys().hasAll([
+          'ownerId', 'weightKg', 'displayUnit', 'bodyFatPct', 'musclePct',
+          'scaleSource', 'shareMode', 'loggedDate', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'weightKg', 'displayUnit', 'bodyFatPct', 'musclePct',
+          'scaleSource', 'shareMode', 'loggedDate', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() > 0 && data.ownerId.size() <= 128
+        && data.weightKg is number && data.weightKg >= 20 && data.weightKg <= 300
+        && data.displayUnit in ['kg', 'lb']
+        && data.bodyFatPct is number && data.bodyFatPct >= 0 && data.bodyFatPct <= 70
+        && data.musclePct is number && data.musclePct >= 0 && data.musclePct <= 85
+        && data.scaleSource in ['withings', 'eufy', 'renpho', 'nuffield-inbody', 'apple-health', 'health-connect', 'manual']
+        && data.shareMode in ['private', 'trend_only', 'full']
+        && data.loggedDate is string && data.loggedDate.size() > 0 && data.loggedDate.size() <= 20
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 40;
+    }
+
+    match /clubs/{clubId} {
+      allow get: if isAuthenticated()
+        && (resource.data.ownerId == request.auth.uid || isClubMember(clubId));
+      allow list: if false;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && !exists(/databases/$(database)/documents/clubs/$(clubId))
+        && isValidClub(request.resource.data, clubId);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && isValidClub(request.resource.data, clubId)
+        && areImmutableFieldsUnchanged(['ownerId', 'clubId', 'createdAt']);
+      allow delete: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /members/{userId} {
+      allow get: if isOwner(userId) || isClubMember(resource.data.clubId);
+      allow list: if isClubMember(resource.data.clubId);
+      allow create: if isOwner(userId)
+        && request.resource.data.ownerId == userId
+        && isValidMember(request.resource.data)
+        && isValidInitialMemberStats(request.resource.data)
+        && canJoinClub(request.resource.data.clubId, request.resource.data.joinCode);
+      allow update: if isOwner(userId)
+        && isValidMember(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt'])
+        && isValidMemberStatsUpdate(resource.data, request.resource.data)
+        && (
+          (request.resource.data.clubId == resource.data.clubId && request.resource.data.joinCode == resource.data.joinCode)
+          || canJoinClub(request.resource.data.clubId, request.resource.data.joinCode)
+        );
+      allow delete: if isOwner(userId);
+    }
+
+    match /activityLogs/{logId} {
+      allow get, list: if isClubMember(resource.data.clubId);
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isClubMember(request.resource.data.clubId)
+        && request.resource.data.memberName == myMemberData().displayName
+        && isValidActivityLog(request.resource.data);
+      allow update: if false;
+      allow delete: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /weekPlans/{userId} {
+      allow get, delete: if isOwner(userId);
+      allow list: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && request.resource.data.ownerId == userId
+        && isValidWeekPlan(request.resource.data);
+      allow update: if isOwner(userId)
+        && isValidWeekPlan(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId']);
+    }
+
+    match /defaultOrders/{orderId} {
+      allow get, list, delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidDefaultOrder(request.resource.data);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && isValidDefaultOrder(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt']);
+    }
+
+    match /weighIns/{entryId} {
+      allow get, list, delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isValidWeighIn(request.resource.data);
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && isValidWeighIn(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'createdAt']);
+    }
+
+    match /cheers/{cheerId} {
+      allow get, list: if isClubMember(resource.data.clubId);
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isClubMember(request.resource.data.clubId)
+        && isValidCheer(request.resource.data)
+        && exists(/databases/$(database)/documents/activityLogs/$(request.resource.data.activityLogId))
+        && get(/databases/$(database)/documents/activityLogs/$(request.resource.data.activityLogId)).data.clubId == request.resource.data.clubId;
+      allow update: if false;
+      allow delete: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /familyInvites/{inviteId} {
+      allow get, list, delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.ownerId == request.auth.uid
+        && isClubMember(request.resource.data.clubId)
+        && isValidInvite(request.resource.data);
+      allow update: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

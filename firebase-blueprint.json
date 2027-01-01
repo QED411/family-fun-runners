@@ -1,0 +1,265 @@
+{
+  "entities": {
+    "Club": {
+      "title": "Private Family Club",
+      "description": "Isolated family running club with an unguessable cryptographically random joinCode for private membership verification.",
+      "type": "object",
+      "properties": {
+        "clubId": { "type": "string", "maxLength": 64 },
+        "clubName": { "type": "string", "maxLength": 80 },
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "joinCode": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["clubId", "clubName", "ownerId", "joinCode", "createdAt"]
+    },
+    "MemberProfile": {
+      "title": "Family Member Profile",
+      "description": "Personal profile, club membership, onboarding interview choices, fasting protocol, struggle windows, and consistency stats.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "clubId": { "type": "string", "maxLength": 64 },
+        "clubName": { "type": "string", "maxLength": 80 },
+        "joinCode": { "type": "string", "maxLength": 40 },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "rosterSlot": { "type": "string", "maxLength": 64 },
+        "city": { "type": "string", "maxLength": 80 },
+        "targetRace": { "type": "string", "maxLength": 120 },
+        "targetDistance": { "type": "string", "maxLength": 32 },
+        "fitnessLevel": { "type": "string", "maxLength": 32 },
+        "trainingMode": { "type": "string", "maxLength": 32 },
+        "nuffieldMember": { "type": "boolean" },
+        "daysPerWeek": { "type": "number" },
+        "includeEggs": { "type": "boolean" },
+        "nutritionMode": { "type": "string", "maxLength": 32 },
+        "dailyProteinTarget": { "type": "number" },
+        "fastingProtocol": {
+          "type": "string",
+          "description": "none, 16_8, 18_6, omad, adf",
+          "maxLength": 32
+        },
+        "fastingActiveSince": { "type": "string", "maxLength": 40 },
+        "struggleWindows": {
+          "type": "array",
+          "description": "Configured struggle windows (max 5) with id, pingTime, trapTime, title, preAction, inMomentCue, enabled."
+        },
+        "appleHealthConnected": { "type": "boolean" },
+        "totalMiles": { "type": "number" },
+        "totalWorkouts": { "type": "number" },
+        "floorDays": { "type": "number" },
+        "totalXp": { "type": "number" },
+        "currentStreak": { "type": "number" },
+        "bestStreak": { "type": "number" },
+        "lastActiveDate": { "type": "string", "maxLength": 20 },
+        "interviewCompleted": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": [
+        "ownerId",
+        "clubId",
+        "clubName",
+        "joinCode",
+        "displayName",
+        "rosterSlot",
+        "city",
+        "targetRace",
+        "targetDistance",
+        "fitnessLevel",
+        "trainingMode",
+        "nuffieldMember",
+        "daysPerWeek",
+        "includeEggs",
+        "nutritionMode",
+        "dailyProteinTarget",
+        "fastingProtocol",
+        "fastingActiveSince",
+        "struggleWindows",
+        "appleHealthConnected",
+        "totalMiles",
+        "totalWorkouts",
+        "floorDays",
+        "totalXp",
+        "currentStreak",
+        "bestStreak",
+        "lastActiveDate",
+        "interviewCompleted",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ActivityLog": {
+      "title": "Activity & Health Floor Log",
+      "description": "Immutable club-scoped 1-tap health floor check-in, run/walk/gym workout, fasting win, struggle-window win, or default order meal.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "clubId": { "type": "string", "maxLength": 64 },
+        "memberName": { "type": "string", "maxLength": 80 },
+        "memberCity": { "type": "string", "maxLength": 80 },
+        "type": { "type": "string", "maxLength": 24 },
+        "title": { "type": "string", "maxLength": 120 },
+        "miles": { "type": "number" },
+        "durationMin": { "type": "number" },
+        "proteinGrams": { "type": "number" },
+        "xpEarned": { "type": "number" },
+        "mode": { "type": "string", "maxLength": 24 },
+        "notes": { "type": "string", "maxLength": 280 },
+        "loggedDate": { "type": "string", "maxLength": 20 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": [
+        "ownerId",
+        "clubId",
+        "memberName",
+        "memberCity",
+        "type",
+        "title",
+        "miles",
+        "durationMin",
+        "proteinGrams",
+        "xpEarned",
+        "mode",
+        "notes",
+        "loggedDate",
+        "createdAt"
+      ]
+    },
+    "WeekPlan": {
+      "title": "Weekly Calendar Sketchpad",
+      "description": "Owner's Mon-Sun week-ahead plan with training slots, fasting schedule (OMAD/ADF/16:8), and client dinner flags.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "weekStart": { "type": "string", "maxLength": 20 },
+        "days": { "type": "array" },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "weekStart", "days", "updatedAt"]
+    },
+    "DefaultOrder": {
+      "title": "Saved Go-To Restaurant Default Order",
+      "description": "Owner's memorized restaurant spot (e.g., Naya, Chipotle, Pret, Chopt) and default lacto-ovo veg order + deep link.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "placeName": { "type": "string", "maxLength": 80 },
+        "cityTag": { "type": "string", "maxLength": 60 },
+        "orderText": { "type": "string", "maxLength": 240 },
+        "proteinGrams": { "type": "number" },
+        "orderUrl": { "type": "string", "maxLength": 300 },
+        "containsEgg": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": [
+        "ownerId",
+        "placeName",
+        "cityTag",
+        "orderText",
+        "proteinGrams",
+        "orderUrl",
+        "containsEgg",
+        "createdAt"
+      ]
+    },
+    "FamilyCheer": {
+      "title": "Family Cheer",
+      "description": "Club-scoped kudos reaction sent to celebrate a same-club member's activity log.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "clubId": { "type": "string", "maxLength": 64 },
+        "fromName": { "type": "string", "maxLength": 80 },
+        "activityLogId": { "type": "string", "maxLength": 128 },
+        "emoji": { "type": "string", "maxLength": 16 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["ownerId", "clubId", "fromName", "activityLogId", "emoji", "createdAt"]
+    },
+    "FamilyInvite": {
+      "title": "Shareable Family Invite",
+      "description": "Owner-only record of custom shareable invite links created by a club member.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "clubId": { "type": "string", "maxLength": 64 },
+        "code": { "type": "string", "maxLength": 40 },
+        "createdByName": { "type": "string", "maxLength": 80 },
+        "targetCity": { "type": "string", "maxLength": 80 },
+        "welcomeNote": { "type": "string", "maxLength": 200 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": [
+        "ownerId",
+        "clubId",
+        "code",
+        "createdByName",
+        "targetCity",
+        "welcomeNote",
+        "createdAt"
+      ]
+    },
+    "WeighIn": {
+      "title": "Private Smart Scale Weigh-In",
+      "description": "Owner-only personal weight and body composition record synced indirectly from Withings/Eufy/Renpho/Nuffield InBody scales.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "weightKg": { "type": "number" },
+        "displayUnit": { "type": "string", "maxLength": 8 },
+        "bodyFatPct": { "type": "number" },
+        "musclePct": { "type": "number" },
+        "scaleSource": { "type": "string", "maxLength": 32 },
+        "shareMode": { "type": "string", "maxLength": 24 },
+        "loggedDate": { "type": "string", "maxLength": 20 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": [
+        "ownerId",
+        "weightKg",
+        "displayUnit",
+        "bodyFatPct",
+        "musclePct",
+        "scaleSource",
+        "shareMode",
+        "loggedDate",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/clubs/{clubId}": {
+      "schema": "Club",
+      "description": "Private family clubs; get restricted to club owner or verified club members, list denied, create/update/delete restricted to owner."
+    },
+    "/members/{userId}": {
+      "schema": "MemberProfile",
+      "description": "Family member profiles and stats; get/list restricted strictly to verified same-club members, writes restricted to owner with joinCode verification and bounded stat deltas."
+    },
+    "/activityLogs/{logId}": {
+      "schema": "ActivityLog",
+      "description": "Club-scoped health floor, workouts, and privacy-safe weigh-in check-ins; get/list restricted strictly to verified same-club members, immutable after create."
+    },
+    "/weekPlans/{userId}": {
+      "schema": "WeekPlan",
+      "description": "Private Mon-Sun calendar sketchpad and client dinner plan; readable and writable only by the owner."
+    },
+    "/defaultOrders/{orderId}": {
+      "schema": "DefaultOrder",
+      "description": "Personal saved go-to restaurant spots and default orders; readable and writable only by the owner."
+    },
+    "/weighIns/{entryId}": {
+      "schema": "WeighIn",
+      "description": "Strictly private owner-only smart scale weigh-in history (exact kg/lb, body fat %, muscle %)."
+    },
+    "/cheers/{cheerId}": {
+      "schema": "FamilyCheer",
+      "description": "Club-scoped kudos reactions on same-club activity logs; get/list restricted to verified same-club members, create verifies target log exists in same club."
+    },
+    "/familyInvites/{inviteId}": {
+      "schema": "FamilyInvite",
+      "description": "Personal invite records; get/list/delete restricted to creator (owner) only, create requires club membership."
+    }
+  }
+}
