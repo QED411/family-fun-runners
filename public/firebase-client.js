@@ -20,6 +20,8 @@ import {
   where,
 } from 'https://www.gstatic.com/firebasejs/11.6.0/firebase-firestore.js';
 
+import { firestoreDatabaseIdFor, loadFirebaseConfig } from './firebase-config.js';
+
 let appInstance = null;
 let authInstance = null;
 let dbInstance = null;
@@ -37,14 +39,10 @@ export async function initFirebase() {
   if (dbInstance && authInstance) {
     return { app: appInstance, auth: authInstance, db: dbInstance };
   }
-  const resp = await fetch('/firebase-applet-config.json', { cache: 'no-store' });
-  if (!resp.ok) {
-    throw new Error('Could not load Firebase configuration.');
-  }
-  const cfg = await resp.json();
+  const cfg = await loadFirebaseConfig();
   appInstance = initializeApp(cfg);
   authInstance = getAuth(appInstance);
-  dbInstance = getFirestore(appInstance, cfg.firestoreDatabaseId);
+  dbInstance = getFirestore(appInstance, firestoreDatabaseIdFor(cfg));
   return { app: appInstance, auth: authInstance, db: dbInstance };
 }
 
