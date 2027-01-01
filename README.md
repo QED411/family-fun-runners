@@ -17,5 +17,22 @@ Cross-platform (iPhone + Android PWA + native SwiftUI iOS companion) family runn
   - `public/supermarkets.js` — Local grocery hubs (Waitrose Barbican, Stop & Shop/ACME/Whole Foods Briarcliff, Tesco/Aldi/Sainsbury's Kings Langley, Nottingham, Canberra) and normal restock cadence with healthy adjacent swaps.
   - `public/scales.js` — Compatible Wi-Fi/Bluetooth smart scales (Withings Body Wi-Fi, Eufy P2 Pro, RENPHO) and rolling weigh-in trend calculator.
   - `public/firebase-client.js` — Firebase Auth & Firestore client bootstrap.
+  - `public/run-tracker.js` — Live Run timing (wall clock, survives a locked screen) and GPS distance (jitter, jump and drift filtering).
+  - `public/workouts.js` — Timed family interval workouts (5 original routines, Starter to Strong) with voice cues; finishing logs a strength session.
+  - `public/progress.js` — Streak logic.
 - **Security Rules & Schema:** `firestore.rules` (audited 5/5 — private `/clubs/{clubId}` join-code verification, strict cross-club isolation, owner-only `/weighIns`, `/weekPlans`, `/defaultOrders`, `/familyInvites`, bounded stat deltas, immutable `activityLogs`, foreign-key verified `cheers`, element-level nested list validation) and `firebase-blueprint.json`.
 - **Native iOS Companion (`ios-app/`):** SwiftUI + HealthKit + Activity Rings reference codebase.
+
+## Testing
+Requires Node.js 22+. No packages to install.
+
+```bash
+npm test
+```
+
+Runs the unit tests in `test/` with Node's built-in test runner: server (including malformed URLs and path traversal), Live Run GPS and timer, calendar (.ics) export, heart-rate zones, race countdown, streaks, weigh-ins, menu analyzer, workouts, and a smoke test that boots `public/app.js` with a fake browser and stubbed Firebase and clicks through the workout and Live Run screens.
+
+Not covered: real Google sign-in, real Firestore rules (needs the Firebase emulator), real GPS/Bluetooth hardware, and the SwiftUI app in `ios-app/`.
+
+## Heart-rate zones
+Zones use an estimated max heart rate of 208 − 0.7 × age. Each person can enter their age on the Live Run screen; it is stored only in that phone's browser storage, never in Firestore. Without an age, the original fixed adult thresholds apply.

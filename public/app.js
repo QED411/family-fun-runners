@@ -33,6 +33,7 @@ import {
   getTodayIsoDate,
   QUEST_MILESTONES,
   RACES_2027,
+  resolveTargetRace,
   SIMPLE_HOME_STAPLES,
 } from './data.js';
 import {
@@ -46,9 +47,9 @@ import {
   connectBluetoothHeartRate,
   fetchTomorrowWeather,
   getClothingRecommendation,
+  estimateMaxHr,
   getHrZone,
   GRIT_QUOTES,
-  haversineMiles,
   LOCAL_PARKRUNS,
   MICRO_WINS,
   NEIGHBORHOOD_ROUTES,
@@ -71,6 +72,118 @@ import {
   getLocalSupermarketsForCity,
   slugifyClubId,
 } from './local-discovery.js';
+import { computeNextStreak } from './progress.js';
+import {
+  buildWorkoutPlan,
+  getRoutine,
+  getWorkoutPosition,
+  routineMinutes,
+  skipToNextStep,
+  WORKOUT_LEVELS,
+  WORKOUT_ROUTINES,
+  workoutXp,
+  workSecondsDone,
+} from './workouts.js';
+import {
+  addGpsFix,
+  addManualMiles,
+  createRunTracker,
+  elapsedSeconds,
+  formatClock,
+  formatPace,
+  pauseTracker,
+  startTracker,
+  totalMiles,
+} from './run-tracker.js';
+
+function freshLiveRun() {
+  return {
+    tracker: createRunTracker(),
+    bpm: 0,
+    voiceOn: true,
+    gpsStatus: 'Ready',
+    nextCueAtSec: 300,
+  };
+}
+
+function liveElapsedSec() {
+  return elapsedSeconds(state.liveRun.tracker, Date.now());
+}
+
+// Age for heart-rate zones is kept on this device only (never sent to the cloud),
+// keyed per signed-in person so family members sharing a phone don't overwrite each other.
+function hrAgeKey() {
+  return `ffr.hrAge.${state.user?.uid || 'guest'}`;
+}
+
+function getLocalAge() {
+  try {
+    const v = Number(localStorage.getItem(hrAgeKey()));
+    return v >= 5 && v <= 100 ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function setLocalAge(raw) {
+  const v = Math.round(Number(raw));
+  try {
+    if (v >= 5 && v <= 100) localStorage.setItem(hrAgeKey(), String(v));
+    else localStorage.removeItem(hrAgeKey());
+  } catch {
+    // storage unavailable (private mode); zones fall back to fixed thresholds
+  }
+}
+
+function liveMiles() {
+  return totalMiles(state.liveRun.tracker);
+}
+
+// --- Timed workouts ---
+function workoutElapsedSec() {
+  const w = state.workout;
+  if (!w) return 0;
+  return Math.min(w.plan.totalSec, elapsedSeconds(w.tracker, Date.now()) + w.skipOffsetSec);
+}
+
+function stopWorkoutTicker() {
+  clearInterval(workoutInterval);
+  workoutInterval = null;
+}
+
+function announceWorkoutStep(pos) {
+  if (!state.workout?.voiceOn || pos.done) return;
+  const st = pos.step;
+  if (st.kind === 'work') {
+    speakCoachCue(`${st.label}. ${st.durationSec} seconds. ${st.exercise?.cue || ''}`);
+  } else {
+    speakCoachCue(`${st.label}. ${pos.next ? `Next up: ${pos.next.label}.` : ''}`);
+  }
+}
+
+function tickWorkout() {
+  const w = state.workout;
+  if (!w) return stopWorkoutTicker();
+  const elapsed = workoutElapsedSec();
+  const pos = getWorkoutPosition(w.plan, elapsed);
+  if (pos.done) {
+    w.tracker = pauseTracker(w.tracker, Date.now());
+    stopWorkoutTicker();
+    if (w.voiceOn) speakCoachCue('Workout complete. Great work. Tap finish to log it.');
+    render();
+    return;
+  }
+  if (pos.index !== w.lastStepIndex) {
+    w.lastStepIndex = pos.index;
+    announceWorkoutStep(pos);
+    render();
+    return;
+  }
+  const el = document.getElementById('workout-countdown');
+  if (el) el.textContent = formatClock(pos.remainingSec);
+  const totalEl = document.getElementById('workout-elapsed');
+  if (totalEl) totalEl.textContent = `${formatClock(elapsed)} / ${formatClock(w.plan.totalSec)}`;
+}
 
 // --- Reactive App State ---
 const state = {
@@ -116,17 +229,9 @@ const state = {
   quoteIdx: new Date().getDate() % GRIT_QUOTES.length,
   kitPhotoDataUrl: null,
   showLiveRun: false,
-  liveRun: {
-    running: false,
-    elapsedSec: 0,
-    miles: 0,
-    bpm: 0,
-    voiceOn: true,
-    gpsStatus: 'Ready',
-    lastPos: null,
-    nextCueAtSec: 300,
-  },
+  liveRun: freshLiveRun(),
   postRunDebrief: null,
+  workout: null,
   completedMicroWins: {},
   hypeBanner: null,
 };
@@ -138,6 +243,7 @@ let timerInterval = null;
 let toastTimeout = null;
 let fastingTickInterval = null;
 let liveRunInterval = null;
+let workoutInterval = null;
 let gpsWatchId = null;
 
 function generateJoinCode(len = 12) {
@@ -231,15 +337,6 @@ function getActiveClubJoinCode() {
 function getMyLogs() {
   if (!state.user) return [];
   return state.logs.filter((l) => l.ownerId === state.user.uid);
-}
-
-function computeNextStreak(lastDate, currentStreak, today) {
-  if (!lastDate) return 1;
-  if (lastDate === today) return Math.max(1, currentStreak || 1);
-  const prev = new Date(`${lastDate}T00:00:00`);
-  const curr = new Date(`${today}T00:00:00`);
-  const diff = Math.round((curr - prev) / (1000 * 60 * 60 * 24));
-  return diff === 1 ? (currentStreak || 0) + 1 : 1;
 }
 
 function openInterviewModal(forceNewClub = false) {
@@ -1119,7 +1216,8 @@ function renderTodayTab() {
 
   const coach = getActiveCoachMoment(profile?.struggleWindows, profile?.fastingProtocol);
   const fastInfo = getFastingElapsedInfo(profile);
-  const daysToRace = daysUntil('2027-11-13');
+  const targetRaceInfo = resolveTargetRace(profile?.targetRace, RACES_2027, today);
+  const daysToRace = targetRaceInfo ? daysUntil(targetRaceInfo.isoDate) : null;
   const daysToNuffield = daysUntil('2027-01-04');
 
   return `
@@ -1139,7 +1237,9 @@ function renderTodayTab() {
     <section class="card coach-hero">
       <div class="row-wrap" style="justify-content:space-between;align-items:flex-start">
         <div>
-          <p class="eyebrow" style="color:#FF6482">${esc(coach.badge)} • ${daysToRace}d to Nov 2027</p>
+          <p class="eyebrow" style="color:#FF6482">${esc(coach.badge)} • ${
+            targetRaceInfo ? `${daysToRace}d to ${esc(targetRaceInfo.name)}` : 'Pick a target race'
+          }</p>
           <h2 class="card-title" style="font-size:21px;color:#fff">${esc(coach.headline)}</h2>
         </div>
         <span class="pill orange" style="background:rgba(255,149,0,0.22);color:#FFB340">🔥 ${profile?.currentStreak ?? 0}d Streak • ${profile?.totalXp ?? 0} XP</span>
@@ -2281,6 +2381,27 @@ function renderTrainAndRacesTab() {
   const shortcutTemplate = `${window.location.origin}/?miles=[Distance]&steps=[Steps]`;
 
   return `
+    <!-- Timed family workouts -->
+    <section class="card">
+      <div class="card-header">
+        <div>
+          <p class="eyebrow green">Timed Intervals • Voice Cues • No Equipment</p>
+          <h2 class="card-title">Family Workouts</h2>
+        </div>
+      </div>
+      ${WORKOUT_ROUTINES.map(
+        (r) => `
+          <div class="list-row" style="margin-bottom:8px">
+            <div>
+              <div style="font-weight:700;font-size:14px">${esc(r.name)} <span class="pill">${esc(WORKOUT_LEVELS[r.level] || r.level)}</span></div>
+              <div style="font-size:12px;color:var(--text-secondary)">${routineMinutes(r)} min • ${r.rounds} rounds • ${r.workSec}s on / ${r.restSec}s off</div>
+              <div style="font-size:12px;color:var(--text-secondary)">${esc(r.forWho)}</div>
+            </div>
+            <button class="btn-primary" data-action="open-workout" data-routine="${esc(r.id)}">Start</button>
+          </div>`
+      ).join('')}
+    </section>
+
     <!-- Training Floor: Bodyweight vs Nuffield Barbican vs Gym -->
     <section class="card">
       <div class="card-header">
@@ -2602,14 +2723,10 @@ function renderInterviewModal() {
 function renderLiveRunModal() {
   if (!state.showLiveRun) return '';
   const lr = state.liveRun;
-  const mins = Math.floor(lr.elapsedSec / 60);
-  const secs = lr.elapsedSec % 60;
-  const paceMin = lr.miles > 0.05 ? lr.elapsedSec / 60 / lr.miles : 0;
-  const paceStr =
-    paceMin > 0 && paceMin < 45
-      ? `${Math.floor(paceMin)}:${String(Math.round((paceMin % 1) * 60)).padStart(2, '0')} /mi`
-      : '--:--';
-  const hrZone = getHrZone(lr.bpm);
+  const elapsed = liveElapsedSec();
+  const miles = liveMiles();
+  const paceStr = formatPace(elapsed, miles);
+  const hrZone = getHrZone(lr.bpm, getLocalAge());
   const city = getCurrentProfile()?.city || state.inviteParams.city || 'Briarcliff Manor, NY';
   const route = getLocalRouteForCity(city);
 
@@ -2627,11 +2744,11 @@ function renderLiveRunModal() {
         <div class="modal-body">
           <div class="live-hud-grid">
             <div class="live-stat-box">
-              <div class="live-stat-val" id="live-elapsed">${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}</div>
+              <div class="live-stat-val" id="live-elapsed">${formatClock(elapsed)}</div>
               <div style="font-size:11.5px;color:var(--text-secondary);font-weight:600">Elapsed Time</div>
             </div>
             <div class="live-stat-box">
-              <div class="live-stat-val" id="live-miles">${lr.miles.toFixed(2)}</div>
+              <div class="live-stat-val" id="live-miles">${miles.toFixed(2)}</div>
               <div style="font-size:11.5px;color:var(--text-secondary);font-weight:600">Miles (${esc(lr.gpsStatus)})</div>
             </div>
             <div class="live-stat-box">
@@ -2642,6 +2759,18 @@ function renderLiveRunModal() {
               <div class="live-stat-val" style="color:${hrZone.color}">${lr.bpm || '--'}</div>
               <div style="font-size:11.5px;color:var(--text-secondary);font-weight:600">BPM • ${esc(hrZone.zone)}</div>
             </div>
+          </div>
+
+          <div class="toggle-row">
+            <div>
+              <strong style="font-size:13.5px">❤️ Heart-rate zones for your age</strong>
+              <div style="font-size:12px;color:var(--text-secondary)">${
+                getLocalAge()
+                  ? `Est. max ${estimateMaxHr(getLocalAge())} bpm. Saved on this phone only.`
+                  : 'Add your age so zones fit you, not a generic adult. Saved on this phone only.'
+              }</div>
+            </div>
+            <input id="hr-age-input" type="number" inputmode="numeric" min="5" max="100" placeholder="Age" value="${getLocalAge() ?? ''}" style="width:70px" aria-label="Age for heart-rate zones" />
           </div>
 
           <div class="toggle-row">
@@ -2669,8 +2798,75 @@ function renderLiveRunModal() {
         </div>
 
         <div class="modal-footer">
-          <button class="btn-secondary" data-action="live-start-pause">${lr.running ? '⏸ Pause' : '▶ Start Run'}</button>
+          <button class="btn-secondary" data-action="live-start-pause">${lr.tracker.running ? '⏸ Pause' : elapsed > 0 ? '▶ Resume' : '▶ Start Run'}</button>
           <button class="btn-primary" data-action="live-finish" ${state.saving ? 'disabled' : ''}>✓ Finish &amp; See Debrief</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderWorkoutModal() {
+  const w = state.workout;
+  if (!w) return '';
+  const routine = getRoutine(w.routineId);
+  const elapsed = workoutElapsedSec();
+  const pos = getWorkoutPosition(w.plan, elapsed);
+  const st = pos.step;
+  const isWork = st?.kind === 'work';
+  const started = elapsed > 0 || w.tracker.running;
+
+  let body;
+  if (pos.done) {
+    body = `
+      <div class="live-stat-box" style="text-align:center">
+        <div class="live-stat-val">Done!</div>
+        <div style="font-size:12.5px;color:var(--text-secondary)">${w.plan.rounds} rounds • ${formatClock(w.plan.totalSec)} • +${workoutXp(w.plan, elapsed)} XP</div>
+      </div>`;
+  } else {
+    body = `
+      <div class="live-stat-box" style="text-align:center">
+        <div style="font-size:12px;color:var(--text-secondary);font-weight:700">Round ${st.round} of ${w.plan.rounds} • ${isWork ? 'Work' : 'Rest'}</div>
+        <div class="live-stat-val" style="font-size:22px">${esc(st.label)}</div>
+        <div class="live-stat-val" id="workout-countdown" style="color:${isWork ? '#34C759' : 'var(--text-secondary)'}">${formatClock(pos.remainingSec)}</div>
+        <div id="workout-elapsed" style="font-size:12px;color:var(--text-secondary)">${formatClock(elapsed)} / ${formatClock(w.plan.totalSec)}</div>
+      </div>
+      ${
+        isWork && st.exercise
+          ? `<div class="nuffield-banner">
+              <div style="font-size:13px">${esc(st.exercise.cue)}</div>
+              <div style="font-size:12px;color:var(--text-secondary);margin-top:4px">Easier: ${esc(st.exercise.easier)} • Harder: ${esc(st.exercise.harder)}</div>
+            </div>`
+          : ''
+      }
+      ${pos.next ? `<div style="font-size:12.5px;color:var(--text-secondary)">Next up: <strong>${esc(pos.next.label)}</strong></div>` : ''}`;
+  }
+
+  return `
+    <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Timed workout">
+      <div class="modal-sheet">
+        <div style="padding:15px 18px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center">
+          <div>
+            <p class="eyebrow" style="margin-bottom:2px">${esc(WORKOUT_LEVELS[routine?.level] || '')} • ${esc(routine?.where || '')}</p>
+            <h2 style="margin:0;font-size:17.5px">${esc(routine?.name || 'Workout')}</h2>
+          </div>
+          <button class="icon-btn" data-action="close-workout" aria-label="Close">✕</button>
+        </div>
+        <div class="modal-body">
+          ${body}
+          <div class="toggle-row">
+            <div><strong style="font-size:13.5px">🎧 Voice cues (${w.voiceOn ? 'On' : 'Muted'})</strong></div>
+            <button class="ios-switch ${w.voiceOn ? 'on' : ''}" data-action="workout-toggle-voice"></button>
+          </div>
+        </div>
+        <div class="modal-footer">
+          ${
+            pos.done
+              ? ''
+              : `<button class="btn-secondary" data-action="workout-start-pause">${w.tracker.running ? '⏸ Pause' : started ? '▶ Resume' : '▶ Start'}</button>
+                 <button class="btn-secondary" data-action="workout-skip" ${started ? '' : 'disabled'}>Skip ⏭</button>`
+          }
+          <button class="btn-primary" data-action="workout-finish" ${state.saving || workSecondsDone(w.plan, elapsed) < 60 ? 'disabled' : ''}>✓ Finish &amp; Log</button>
         </div>
       </div>
     </div>
@@ -2790,6 +2986,7 @@ function render() {
 
       ${renderInterviewModal()}
       ${renderLiveRunModal()}
+      ${renderWorkoutModal()}
       ${renderPostRunDebriefModal()}
       ${state.toast ? `<div class="toast" role="status">${esc(state.toast)}</div>` : ''}
     </div>
@@ -3084,6 +3281,77 @@ document.addEventListener('click', async (e) => {
       state.quoteIdx = (state.quoteIdx + 1) % GRIT_QUOTES.length;
       render();
       break;
+    case 'open-workout': {
+      const routine = getRoutine(btn.dataset.routine);
+      if (!routine) break;
+      stopWorkoutTicker();
+      state.workout = {
+        routineId: routine.id,
+        plan: buildWorkoutPlan(routine),
+        tracker: createRunTracker(),
+        skipOffsetSec: 0,
+        lastStepIndex: -1,
+        voiceOn: true,
+      };
+      render();
+      break;
+    }
+    case 'close-workout':
+      stopWorkoutTicker();
+      state.workout = null;
+      render();
+      break;
+    case 'workout-toggle-voice':
+      if (state.workout) state.workout.voiceOn = !state.workout.voiceOn;
+      render();
+      break;
+    case 'workout-start-pause': {
+      const w = state.workout;
+      if (!w) break;
+      if (w.tracker.running) {
+        w.tracker = pauseTracker(w.tracker, Date.now());
+        stopWorkoutTicker();
+      } else {
+        w.tracker = startTracker(w.tracker, Date.now());
+        const pos = getWorkoutPosition(w.plan, workoutElapsedSec());
+        w.lastStepIndex = pos.index;
+        announceWorkoutStep(pos);
+        stopWorkoutTicker();
+        workoutInterval = setInterval(tickWorkout, 500);
+      }
+      render();
+      break;
+    }
+    case 'workout-skip': {
+      const w = state.workout;
+      if (!w) break;
+      const cur = workoutElapsedSec();
+      w.skipOffsetSec += skipToNextStep(w.plan, cur) - cur;
+      tickWorkout();
+      render();
+      break;
+    }
+    case 'workout-finish': {
+      const w = state.workout;
+      if (!w) break;
+      stopWorkoutTicker();
+      w.tracker = pauseTracker(w.tracker, Date.now());
+      const elapsed = workoutElapsedSec();
+      const routine = getRoutine(w.routineId);
+      const pos = getWorkoutPosition(w.plan, elapsed);
+      const roundsDone = pos.done ? w.plan.rounds : Math.max(0, (pos.step?.round || 1) - 1);
+      const xpEarned = workoutXp(w.plan, elapsed);
+      state.workout = null;
+      await logActivity({
+        type: 'strength',
+        title: `Workout: ${routine?.name || 'Family Workout'}`,
+        durationMin: Math.max(1, Math.round(elapsed / 60)),
+        xpEarned,
+        mode: 'bodyweight',
+        notes: `${roundsDone} of ${w.plan.rounds} rounds`,
+      });
+      break;
+    }
     case 'open-live-run':
       state.showLiveRun = true;
       render();
@@ -3094,7 +3362,7 @@ document.addEventListener('click', async (e) => {
         navigator.geolocation.clearWatch(gpsWatchId);
         gpsWatchId = null;
       }
-      state.liveRun.running = false;
+      state.liveRun.tracker = pauseTracker(state.liveRun.tracker, Date.now());
       state.showLiveRun = false;
       render();
       break;
@@ -3109,7 +3377,7 @@ document.addEventListener('click', async (e) => {
       await connectBluetoothHeartRate(
         (bpm) => {
           state.liveRun.bpm = bpm;
-          if (state.liveRun.voiceOn && bpm >= 162 && state.liveRun.running) {
+          if (state.liveRun.voiceOn && getHrZone(bpm, getLocalAge()).zone === 'Zone 4+' && state.liveRun.tracker.running) {
             speakCoachCue(`Heart rate ${bpm}. Ease off slightly to protect your Zone 2 base.`);
           }
           render();
@@ -3118,9 +3386,9 @@ document.addEventListener('click', async (e) => {
       );
       break;
     case 'live-add-quarter':
-      state.liveRun.miles = Number((state.liveRun.miles + 0.25).toFixed(2));
+      state.liveRun.tracker = addManualMiles(state.liveRun.tracker, 0.25);
       if (state.liveRun.voiceOn) {
-        speakCoachCue(`${state.liveRun.miles.toFixed(2)} miles logged. Strong steady rhythm.`);
+        speakCoachCue(`${liveMiles().toFixed(2)} miles logged. Strong steady rhythm.`);
       }
       render();
       break;
@@ -3130,33 +3398,30 @@ document.addEventListener('click', async (e) => {
       showToast(`🔊 "${q.quote}" — ${q.author}`);
       break;
     }
-    case 'live-start-pause':
-      state.liveRun.running = !state.liveRun.running;
+    case 'live-start-pause': {
+      const nowMs = Date.now();
+      const wasRunning = state.liveRun.tracker.running;
       clearInterval(liveRunInterval);
-      if (state.liveRun.running) {
+      if (!wasRunning) {
+        const isFirstStart = liveElapsedSec() === 0;
+        state.liveRun.tracker = startTracker(state.liveRun.tracker, nowMs);
         if (state.liveRun.voiceOn) {
           speakCoachCue(
-            `Session started. Relax your shoulders, breathe easy, and lock in Zone 2.${state.includeCoffeeStop ? ' Coffee on the return loop is earned step by step.' : ''}`
+            isFirstStart
+              ? `Session started. Relax your shoulders, breathe easy, and lock in Zone 2.${state.includeCoffeeStop ? ' Coffee on the return loop is earned step by step.' : ''}`
+              : 'Resumed. Settle back into an easy rhythm.'
           );
         }
         if (navigator.geolocation && gpsWatchId === null) {
           state.liveRun.gpsStatus = 'GPS Active';
           gpsWatchId = navigator.geolocation.watchPosition(
             (pos) => {
-              const { latitude, longitude, accuracy } = pos.coords;
-              if (accuracy > 45) return;
-              if (state.liveRun.lastPos) {
-                const delta = haversineMiles(
-                  state.liveRun.lastPos.lat,
-                  state.liveRun.lastPos.lon,
-                  latitude,
-                  longitude
-                );
-                if (delta > 0.004 && delta < 0.25) {
-                  state.liveRun.miles = Number((state.liveRun.miles + delta).toFixed(2));
-                }
-              }
-              state.liveRun.lastPos = { lat: latitude, lon: longitude };
+              state.liveRun.tracker = addGpsFix(state.liveRun.tracker, {
+                lat: pos.coords.latitude,
+                lon: pos.coords.longitude,
+                accuracy: pos.coords.accuracy,
+                timeMs: pos.timestamp || Date.now(),
+              });
             },
             () => {
               state.liveRun.gpsStatus = 'Treadmill / Manual';
@@ -3164,54 +3429,49 @@ document.addEventListener('click', async (e) => {
             { enableHighAccuracy: true, maximumAge: 3000, timeout: 10000 }
           );
         }
+        // The interval only refreshes the screen; time comes from the wall clock,
+        // so it stays right when the phone locks or the browser throttles timers.
         liveRunInterval = setInterval(() => {
-          state.liveRun.elapsedSec += 1;
+          const elapsed = liveElapsedSec();
+          const miles = liveMiles();
           const el = document.getElementById('live-elapsed');
-          if (el) {
-            const m = Math.floor(state.liveRun.elapsedSec / 60);
-            const s = state.liveRun.elapsedSec % 60;
-            el.textContent = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-          }
+          if (el) el.textContent = formatClock(elapsed);
           const miEl = document.getElementById('live-miles');
-          if (miEl) miEl.textContent = state.liveRun.miles.toFixed(2);
-          if (state.liveRun.voiceOn && state.liveRun.elapsedSec >= state.liveRun.nextCueAtSec) {
-            state.liveRun.nextCueAtSec += 300;
-            const minsDone = Math.round(state.liveRun.elapsedSec / 60);
+          if (miEl) miEl.textContent = miles.toFixed(2);
+          const paceEl = document.getElementById('live-pace');
+          if (paceEl) paceEl.textContent = formatPace(elapsed, miles);
+          if (state.liveRun.voiceOn && elapsed >= state.liveRun.nextCueAtSec) {
+            while (state.liveRun.nextCueAtSec <= elapsed) state.liveRun.nextCueAtSec += 300;
+            const minsDone = Math.round(elapsed / 60);
             const q = GRIT_QUOTES[minsDone % GRIT_QUOTES.length];
             const hrCue = state.liveRun.bpm ? ` Heart rate ${state.liveRun.bpm}.` : '';
-            speakCoachCue(
-              `${minsDone} minutes in. Distance ${state.liveRun.miles.toFixed(2)} miles.${hrCue} ${q.audioLine}`
-            );
+            speakCoachCue(`${minsDone} minutes in. Distance ${miles.toFixed(2)} miles.${hrCue} ${q.audioLine}`);
           }
         }, 1000);
-      } else if (gpsWatchId !== null && navigator.geolocation) {
-        navigator.geolocation.clearWatch(gpsWatchId);
-        gpsWatchId = null;
-        state.liveRun.lastPos = null;
+      } else {
+        state.liveRun.tracker = pauseTracker(state.liveRun.tracker, nowMs);
+        if (gpsWatchId !== null && navigator.geolocation) {
+          navigator.geolocation.clearWatch(gpsWatchId);
+          gpsWatchId = null;
+        }
       }
       render();
       break;
+    }
     case 'live-finish': {
       clearInterval(liveRunInterval);
       if (gpsWatchId !== null && navigator.geolocation) {
         navigator.geolocation.clearWatch(gpsWatchId);
         gpsWatchId = null;
       }
-      const durMin = Math.max(5, Math.round(state.liveRun.elapsedSec / 60));
-      const finalMiles = state.liveRun.miles > 0 ? state.liveRun.miles : Number((durMin * 0.08).toFixed(2));
+      state.liveRun.tracker = pauseTracker(state.liveRun.tracker, Date.now());
+      const durMin = Math.max(1, Math.round(liveElapsedSec() / 60));
+      // Log the distance actually measured; no invented miles when GPS had no signal.
+      const finalMiles = Number(liveMiles().toFixed(2));
       const xpEarned = Math.max(30, Math.round(finalMiles * 15 + durMin * 0.8));
       const city = getCurrentProfile()?.city || state.inviteParams.city || 'Briarcliff Manor, NY';
       const route = getLocalRouteForCity(city);
-      state.liveRun = {
-        running: false,
-        elapsedSec: 0,
-        miles: 0,
-        bpm: 0,
-        voiceOn: true,
-        gpsStatus: 'Ready',
-        lastPos: null,
-        nextCueAtSec: 300,
-      };
+      state.liveRun = freshLiveRun();
       state.showLiveRun = false;
       await logActivity({
         type: 'run',
@@ -3220,7 +3480,12 @@ document.addEventListener('click', async (e) => {
         durationMin: durMin,
         xpEarned,
         mode: getCurrentProfile()?.nuffieldMember ? 'nuffield' : 'outdoor',
-        notes: state.includeCoffeeStop ? `Earned return coffee at ${route.coffeeStop}` : 'Live earbud-coached session',
+        notes:
+          finalMiles > 0
+            ? state.includeCoffeeStop
+              ? `Earned return coffee at ${route.coffeeStop}`
+              : 'Live earbud-coached session'
+            : 'Time only: no GPS distance recorded',
       });
       const dbrief = computeHistoryDebrief(getCurrentProfile(), getMyLogs());
       const q = GRIT_QUOTES[(state.quoteIdx + 1) % GRIT_QUOTES.length];
@@ -3299,6 +3564,11 @@ document.addEventListener('input', (e) => {
 });
 
 document.addEventListener('change', (e) => {
+  if (e.target.id === 'hr-age-input') {
+    setLocalAge(e.target.value);
+    render();
+    return;
+  }
   if (e.target.id === 'kit-photo-input' && e.target.files?.[0]) {
     const file = e.target.files[0];
     const reader = new FileReader();

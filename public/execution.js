@@ -347,8 +347,32 @@ export async function connectBluetoothHeartRate(onBpm, onError) {
   }
 }
 
-export function getHrZone(bpm) {
+// Tanaka et al. (2001): max HR ~= 208 - 0.7 x age. An estimate; a tested max HR is better.
+export function estimateMaxHr(age) {
+  const a = Number(age);
+  if (!Number.isFinite(a) || a < 5 || a > 100) return null;
+  return Math.round(208 - 0.7 * a);
+}
+
+const ZONE_STYLE = {
+  z1: { zone: 'Zone 1', label: 'Warm-Up / Easy Walk', color: '#00C7F2' },
+  z2: { zone: 'Zone 2', label: 'Sweet Spot Endurance!', color: '#34C759' },
+  z3: { zone: 'Zone 3', label: 'Steady Tempo', color: '#FF9500' },
+  z4: { zone: 'Zone 4+', label: 'Hard — Ease Back to Zone 2', color: '#FA114F' },
+};
+
+// With an age, zones are % of estimated max HR (<60, 60-70, 70-80, 80+).
+// Without one, falls back to the original fixed adult thresholds.
+export function getHrZone(bpm, age) {
   if (!bpm) return { zone: '--', label: 'Not Connected', color: 'var(--text-muted)' };
+  const maxHr = estimateMaxHr(age);
+  if (maxHr) {
+    const pct = bpm / maxHr;
+    if (pct < 0.6) return ZONE_STYLE.z1;
+    if (pct < 0.7) return ZONE_STYLE.z2;
+    if (pct < 0.8) return ZONE_STYLE.z3;
+    return ZONE_STYLE.z4;
+  }
   if (bpm < 115) return { zone: 'Zone 1', label: 'Warm-Up / Easy Walk', color: '#00C7F2' };
   if (bpm < 138) return { zone: 'Zone 2', label: 'Sweet Spot Endurance!', color: '#34C759' };
   if (bpm < 156) return { zone: 'Zone 3', label: 'Steady Tempo', color: '#FF9500' };
