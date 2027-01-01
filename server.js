@@ -23,9 +23,22 @@ const MIME_TYPES = {
   '.ics': 'text/calendar; charset=utf-8',
 };
 
-const server = http.createServer((req, res) => {
-  const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-  const reqPath = decodeURIComponent(urlObj.pathname);
+export function handleRequest(req, res) {
+  let reqPath;
+  try {
+    const urlObj = new URL(req.url || '/', 'http://localhost');
+    reqPath = decodeURIComponent(urlObj.pathname);
+  } catch {
+    // Malformed URL (e.g. a broken %-escape). Previously this threw and crashed the server.
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Bad Request');
+    return;
+  }
+  if (reqPath.includes('\0')) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Bad Request');
+    return;
+  }
 
   if (reqPath === '/healthz') {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -64,15 +77,22 @@ const server = http.createServer((req, res) => {
 
   const normalized = path.normalize(reqPath === '/' ? '/index.html' : reqPath);
   const safePath = path.join(publicDir, normalized);
-  if (!safePath.startsWith(publicDir)) {
+  if (safePath !== publicDir && !safePath.startsWith(publicDir + path.sep)) {
     res.writeHead(403);
     res.end('Forbidden');
     return;
   }
 
   fs.stat(safePath, (statErr, stats) => {
-    const fileToServe =
-      !statErr && stats.isFile() ? safePath : path.join(publicDir, 'index.html');
+    const found = !statErr && stats.isFile();
+    // A missing file with an extension (e.g. /app.jss) is a real 404, not the app shell.
+    // Extension-less paths still fall back to index.html so app routes keep working.
+    if (!found && path.extname(normalized)) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Not Found');
+      return;
+    }
+    const fileToServe = found ? safePath : path.join(publicDir, 'index.html');
     const ext = path.extname(fileToServe).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
 
@@ -86,12 +106,20 @@ const server = http.createServer((req, res) => {
       res.writeHead(200, {
         'Content-Type': contentType,
         'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=300',
+        'X-Content-Type-Options': 'nosniff',
       });
       res.end(data);
     });
   });
-});
+}
 
-server.listen(PORT, HOST, () => {
-  console.log(`Family Fun Runners listening at http://localhost:${PORT}`);
-});
+export function createServer() {
+  return http.createServer(handleRequest);
+}
+
+// Only listen when run directly (`node server.js`), so tests can import the handler.
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  createServer().listen(PORT, HOST, () => {
+    console.log(`Family Fun Runners listening at http://localhost:${PORT}`);
+  });
+}

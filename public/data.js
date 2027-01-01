@@ -476,10 +476,13 @@ export function analyzeRestaurantMenu(menuText, cuisine, includeEggs) {
   ];
   const meatKeywords = ['chicken', 'beef', 'steak', 'pork', 'bacon', 'salmon', 'tuna', 'shrimp', 'prawn', 'lamb', 'duck', 'turkey', 'veal', 'fish', 'ham', 'sausage', 'prosciutto', 'pepperoni'];
 
+  // Whole-word matching (with plurals), so "champagne" is not ham and "eggplant" is not egg.
+  const hasWord = (text, k) => new RegExp(`\\b${k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(s|es)?\\b`, 'i').test(text);
+
   for (const line of lines) {
     const l = line.toLowerCase();
-    const hasMeat = meatKeywords.some((k) => l.includes(k));
-    const hasVegProtein = vegProteinKeywords.some((k) => l.includes(k));
+    const hasMeat = meatKeywords.some((k) => hasWord(l, k));
+    const hasVegProtein = vegProteinKeywords.some((k) => hasWord(l, k));
     if (!hasMeat && hasVegProtein) {
       picks.push(`Menu Match: "${line}" — strong vegetarian protein choice!`);
     }
@@ -526,17 +529,57 @@ export function analyzeRestaurantMenu(menuText, cuisine, includeEggs) {
   return { picks: picks.slice(0, 4), swaps, avoid };
 }
 
-export function buildCalendarIcs({ displayName, weekDays, struggleWindows, targetRace, parkrunInfo }) {
-  const now = new Date();
+// RFC 5545 TEXT escaping: backslash, semicolon, comma and newlines.
+export function escapeIcsText(value) {
+  return String(value ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/;/g, '\\;')
+    .replace(/,/g, '\\,')
+    .replace(/\r?\n/g, '\\n');
+}
+
+// RFC 5545 line folding: no line longer than 75 octets; continuation lines start with a space.
+export function foldIcsLine(line) {
+  const enc = new TextEncoder();
+  if (enc.encode(line).length <= 75) return line;
+  const parts = [];
+  let current = '';
+  let currentBytes = 0;
+  for (const ch of line) {
+    const b = enc.encode(ch).length;
+    const limit = parts.length === 0 ? 75 : 74; // continuation lines lose one octet to the leading space
+    if (currentBytes + b > limit) {
+      parts.push(current);
+      current = '';
+      currentBytes = 0;
+    }
+    current += ch;
+    currentBytes += b;
+  }
+  parts.push(current);
+  return parts.join('\r\n ');
+}
+
+function formatIcsUtcStamp(d) {
+  return d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+}
+
+const ICS_TEXT_PROPS = ['SUMMARY:', 'DESCRIPTION:', 'LOCATION:'];
+
+export function buildCalendarIcs({ displayName, weekDays, struggleWindows, targetRace, parkrunInfo, now = new Date() }) {
   const monday = new Date(now);
   const diffToMon = (now.getDay() + 6) % 7;
   monday.setDate(now.getDate() - diffToMon);
 
-  const fmtDate = (d, hh, mm) => {
+  // Local "floating" time. setHours normalises overflow, so 20:55 + 10 min becomes 21:05
+  // (previously this produced an invalid "2065").
+  const fmtDate = (base, hh, mm) => {
+    const d = new Date(base);
+    d.setHours(hh, mm, 0, 0);
     const y = d.getFullYear();
     const m = String(d.getMonth() + 1).padStart(2, '0');
     const day = String(d.getDate()).padStart(2, '0');
-    return `${y}${m}${day}T${String(hh).padStart(2, '0')}${String(mm).padStart(2, '0')}00`;
+    return `${y}${m}${day}T${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}00`;
   };
 
   const lines = [
@@ -633,12 +676,14 @@ export function buildCalendarIcs({ displayName, weekDays, struggleWindows, targe
   (struggleWindows || DEFAULT_STRUGGLE_WINDOWS)
     .filter((w) => w.enabled !== false)
     .forEach((w, i) => {
-      const [hh, mm] = (w.pingTime || '16:00').split(':').map(Number);
+      const [rawH, rawM] = String(w.pingTime || '16:00').split(':').map(Number);
+      const hh = Number.isFinite(rawH) && rawH >= 0 && rawH <= 23 ? rawH : 16;
+      const mm = Number.isFinite(rawM) && rawM >= 0 && rawM <= 59 ? rawM : 0;
       lines.push(
         'BEGIN:VEVENT',
         `UID:thaker-coach-ping-${w.id || i}@thakerrunclub`,
-        `DTSTART:${fmtDate(now, hh || 16, mm || 0)}`,
-        `DTEND:${fmtDate(now, hh || 16, (mm || 0) + 10)}`,
+        `DTSTART:${fmtDate(now, hh, mm)}`,
+        `DTEND:${fmtDate(now, hh, mm + 10)}`,
         'RRULE:FREQ=DAILY;COUNT=30',
         `SUMMARY:Coach Ping: ${w.title}`,
         `DESCRIPTION:${w.preAction}`,
@@ -652,7 +697,15 @@ export function buildCalendarIcs({ displayName, weekDays, struggleWindows, targe
     });
 
   lines.push('END:VCALENDAR');
-  return lines.join('\r\n');
+
+  const dtstamp = `DTSTAMP:${formatIcsUtcStamp(now)}`;
+  const out = [];
+  for (const line of lines) {
+    const prop = ICS_TEXT_PROPS.find((p) => line.startsWith(p));
+    out.push(prop ? `${prop}${escapeIcsText(line.slice(prop.length))}` : line);
+    if (line === 'BEGIN:VEVENT') out.push(dtstamp); // DTSTAMP is required in every VEVENT
+  }
+  return `${out.map(foldIcsLine).join('\r\n')}\r\n`;
 }
 
 export function getTodayIsoDate() {
@@ -707,4 +760,51 @@ export function getActiveCoachMoment(struggleWindows, fastingProtocol) {
     message: 'Just hit your 3 basics today: 20 mins movement, 10–15 mins strength, and your veg protein default. Consistency beats intensity.',
     winLabel: 'Checked In With Coach (+15 XP)',
   };
+}
+
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
+/**
+ * Pull a calendar date out of free text like "Sat, Nov 13, 2027", "~Nov 13–14, 2027"
+ * or "Pocantico Hills Marathon (Sat, Nov 13)". With no year, picks the next
+ * occurrence on or after `todayIso`. Returns "YYYY-MM-DD" or null.
+ */
+export function parseRaceDate(text, todayIso = getTodayIsoDate()) {
+  const m = String(text || '').match(
+    /\b(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})(?!\d)(?:\s*[–-]\s*\d{1,2})?(?:,?\s*(\d{4}))?/i
+  );
+  if (!m) return null;
+  const month = MONTHS.indexOf(m[1].slice(0, 3).toLowerCase()) + 1;
+  const day = Number(m[2]);
+  if (month < 1 || day < 1 || day > 31) return null;
+  const pad = (n) => String(n).padStart(2, '0');
+  const make = (y) => {
+    const d = new Date(y, month - 1, day);
+    return d.getMonth() === month - 1 ? `${y}-${pad(month)}-${pad(day)}` : null; // rejects Feb 30 etc.
+  };
+  if (m[3]) return make(Number(m[3]));
+  const thisYear = Number(String(todayIso).slice(0, 4));
+  const candidate = make(thisYear);
+  if (candidate && candidate >= todayIso) return candidate;
+  return make(thisYear + 1);
+}
+
+/**
+ * Work out which race a member is counting down to from their profile's targetRace text.
+ * Uses a date written in the text first, then a matching entry in `races`.
+ * Returns { name, isoDate } or null when no date can be found.
+ */
+export function resolveTargetRace(targetRace, races = RACES_2027, todayIso = getTodayIsoDate()) {
+  const text = String(targetRace || '').trim();
+  if (!text) return null;
+  const name = text.replace(/\s*\(.*\)\s*$/, '').trim() || text;
+  const fromText = parseRaceDate(text, todayIso);
+  if (fromText) return { name, isoDate: fromText };
+  const lower = name.toLowerCase();
+  const match = (races || []).find((r) => {
+    const rn = String(r.name || '').toLowerCase();
+    return rn && (lower.includes(rn) || rn.includes(lower));
+  });
+  const iso = match ? parseRaceDate(match.date, todayIso) : null;
+  return iso ? { name: match.name, isoDate: iso } : null;
 }
